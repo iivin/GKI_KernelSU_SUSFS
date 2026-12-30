@@ -926,34 +926,73 @@ jobs:
           git clone --depth 1 --branch "$SUITE_REF" "$SUITE_REPO" "$SUITE_DIR"
           echo "NoMount-Suite 拉取完成，commit: $(git -C "$SUITE_DIR" rev-parse HEAD)"
 
-          # 2. 按仓库实际提供的内核集成入口执行
-          if [ -f "$SUITE_DIR/kernel/setup.sh" ]; then
-            echo "检测到 kernel/setup.sh，按脚本方式集成..."
-            bash "$SUITE_DIR/kernel/setup.sh" "$SUITE_REF"
-            if [ -L "fs/nomount" ]; then
-              echo "已确认 fs/nomount 软链接存在"
-            fi
-          elif [ -d "$SUITE_DIR/hookless" ]; then
+          # 2. 按仓库实际结构集成内核驱动
+          #    上游 maxsteeel/nomount 的 setup.sh 参数语义是「分支名」（bash -s <branch>），
+          #    而非任意 ref。NoMount-Suite 的 kernel/setup.sh 是否保留该约定无法保证，
+          #    因此优先使用 hookless/ 下的版本补丁做确定性集成。
+          if [ -d "$SUITE_DIR/hookless" ]; then
             echo "检测到 hookless/ 目录，列出可用补丁："
             ls -la "$SUITE_DIR/hookless"
-            # 确认与你当前内核版本对应的补丁文件名后，取消下面两行注释并填入实际文件名：
-            # PATCH_FILE="$SUITE_DIR/hookless/<对应内核版本>.patch"
-            # git apply --check "$PATCH_FILE" && git apply "$PATCH_FILE"
-            echo "::warning::请先在上方 ls 输出中确认匹配当前内核版本的 hookless 补丁文件名，并取消 git apply 注释"
+
+            # 根据当前内核版本选择对应补丁（按 KMI 主版本匹配）
+            KERNEL_VER="$(make kernelversion 2>/dev/null || echo "")"
+            if [ -z "$KERNEL_VER" ]; then
+              echo "::error::无法获取内核版本，请在内核源码根目录运行此步骤"
+              exit 1
+            fi
+
+            # 提取主版本号，如 6.1 / 5.15 / 6.6
+            KMI="$(echo "$KERNEL_VER" | cut -d. -f1-2)"
+            echo "当前内核版本: $KERNEL_VER (KMI: $KMI)"
+
+            PATCH_FILE=""
+            for candidate in "$SUITE_DIR"/hookless/*"$KMI"*.patch "$SUITE_DIR"/hookless/*"${KMI%%.*}"*.patch; do
+              if [ -f "$candidate" ]; then
+                PATCH_FILE="$candidate"
+                break
+              fi
+            done
+
+            if [ -z "$PATCH_FILE" ]; then
+              echo "::error::未在 hookless/ 中找到匹配内核 $KMI 的补丁文件"
+              echo "可用补丁列表："
+              ls -la "$SUITE_DIR/hookless"
+              exit 1
+            fi
+
+            echo "使用补丁: $PATCH_FILE"
+            git apply --check "$PATCH_FILE"
+            git apply "$PATCH_FILE"
+            echo "hookless 补丁应用成功"
+
+          elif [ -f "$SUITE_DIR/kernel/setup.sh" ]; then
+            # 回退路径：仅当 hookless/ 不存在时才使用 setup.sh
+            # 不传参数，让脚本使用默认行为，避免参数语义不匹配
+            echo "检测到 kernel/setup.sh，按脚本默认方式集成（不传参）..."
+            bash "$SUITE_DIR/kernel/setup.sh"
+            echo "kernel/setup.sh 执行完成"
+
           else
-            echo "::error::未在 NoMount-Suite 中找到 kernel/setup.sh 或 hookless/ 目录，请检查仓库结构"
+            echo "::error::未在 NoMount-Suite 中找到 hookless/ 目录或 kernel/setup.sh，请检查仓库结构"
             ls -la "$SUITE_DIR"
             exit 1
           fi
 
-          # 3. 启用 CONFIG_NOMOUNT=y（幂等）
+          # 3. 验证驱动文件已就位
+          if [ ! -d "fs/nomount" ]; then
+            echo "::error::集成后未发现 fs/nomount 目录，集成失败"
+            exit 1
+          fi
+          echo "已确认 fs/nomount 目录存在"
+
+          # 4. 启用 CONFIG_NOMOUNT=y（幂等）
           if ! grep -q '^CONFIG_NOMOUNT=y' "$DEFCONFIG"; then
             echo "CONFIG_NOMOUNT=y" >> "$DEFCONFIG"
             echo "已启用 CONFIG_NOMOUNT=y"
           else
             echo "CONFIG_NOMOUNT=y 已存在，跳过"
           fi
-
+          
       - name: 集成 Droidspaces 支持
         if: inputs.droidspaces != 'off'
         working-directory: ${{ env.KERNEL_ROOT }}/common
